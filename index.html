@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Boot Walkman into Quantum</title>
+<meta name="claude:search" content="A one-button phone page that switches a Sony NW-WM1ZM2 Walkman from Android back to the Quantum Linux system over a USB-C cable. It uses Chrome's WebUSB to restart the player into its bootloader and set boot slot B, like fastboot set_active b. Plain page with one large button and a progress log.">
+<style>
+  :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+  body { max-width: 34rem; margin: 0 auto; padding: 1.2rem; line-height: 1.45; }
+  h1 { font-size: 1.4rem; }
+  button { width: 100%; padding: 1.1rem; font-size: 1.2rem; border-radius: .8rem; border: 0; background: #2e6bd8; color: #fff; }
+  button:disabled { opacity: .5; }
+  pre { white-space: pre-wrap; font-size: .95rem; background: rgba(127,127,127,.12); padding: .8rem; border-radius: .6rem; min-height: 4rem; }
+  small { opacity: .75; }
+</style>
+</head>
+<body>
+<h1>Boot Walkman into Quantum</h1>
+<p>Connect the NW-WM1ZM2 to this phone with a USB-C cable, then tap the button. Works from Android (USB debugging on) or from the bootloader screen.</p>
+<button id="go">Boot into Quantum</button>
+<pre id="log"></pre>
+<p><small>It only restarts the Walkman into its bootloader and sets the boot slot to B (Quantum), the same as <code>fastboot set_active b</code>. Nothing on Sony's Android is written. If the phone charges the Walkman but nothing is found, set the phone's USB preference to "This device controls USB" or swap the cable ends.</small></p>
+<pre id="selftest" hidden></pre>
+<script type="module">
+// ZM2-Quantum: Android -> Quantum from a phone (WebUSB). Protocols: AOSP adb (CNXN/AUTH/OPEN) and fastboot.
+const $ = id => document.getElementById(id);
+const log = s => { $('log').textContent += s + '\n'; };
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const store = { get: k => { try { return localStorage.getItem(k); } catch { return null; } },   // may be missing in a sandboxed frame
+                set: (k, v) => { try { localStorage.setItem(k, v); } catch { /* then the Walkman asks to allow USB debugging each time */ } } };
+const enc = s => new TextEncoder().encode(s), dec = b => new TextDecoder().decode(b);
+const ADB = 0x01, FASTBOOT = 0x03;
+const FB_VID = 0x0525, FB_PID = 0xa4a5;   // the Walkman's i.MX U-Boot fastboot gadget ("USB download gadget")
+const FILTERS = [{ classCode: 0xff, subclassCode: 0x42, protocolCode: ADB },
+                 { vendorId: FB_VID, productId: FB_PID, classCode: 0xff, subclassCode: 0x42, protocolCode: FASTBOOT }];
+
+// ---------- big-integer RSA, as adbd expects (PKCS#1 v1.5 over a SHA-1 DigestInfo whose "hash" is the token) ----------
+const bytesToInt = b => b.reduce((v, x) => (v << 8n) | BigInt(x), 0n);
+const intToBytes = (v, n) => { const b = new Uint8Array(n); for (let i = n - 1; i >= 0; i--) { b[i] = Number(v & 0xffn); v >>= 8n; } return b; };
+const b64u = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - s.length % 4) % 4)), c => c.charCodeAt(0));
+const hex = b => [...b].map(x => x.toString(16).padStart(2, '0')).join('');
+function modPow(b, e, m) { let r = 1n; b %= m; while (e > 0n) { if (e & 1n) r = r * b % m; e >>= 1n; b = b * b % m; } return r; }
+function modInv(a, m) { let [r0, r1, s0, s1] = [a % m, m, 1n, 0n]; while (r1) { const q = r0 / r1; [r0, r1] = [r1, r0 - q * r1]; [s0, s1] = [s1, s0 - q * s1]; } return ((s0 % m) + m) % m; }
+const SHA1_INFO = [0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00, 0x04, 0x14];
+
+async function newKey() {
+  const kp = await crypto.subtle.generateKey({ name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' }, true, ['sign', 'verify']);
+  return crypto.subtle.exportKey('jwk', kp.privateKey);
+}
+const fromJwk = j => ({ n: bytesToInt(b64u(j.n)), d: bytesToInt(b64u(j.d)), e: Number(bytesToInt(b64u(j.e))) });
+async function loadKey() {   // kept on this phone, so the Walkman's "Always allow" holds next time
+  let j = JSON.parse(store.get('zm2-adb-key') || 'null');
+  if (!j) { j = await newKey(); store.set('zm2-adb-key', JSON.stringify(j)); }
+  return fromJwk(j);
+}
+function adbSign(key, token) {
+  const k = 256, em = new Uint8Array(k).fill(0xff), t = [...SHA1_INFO, ...token];
+  em[0] = 0; em[1] = 1; em[k - t.length - 1] = 0; em.set(t, k - t.length);
+  return intToBytes(modPow(bytesToInt(em), key.d, key.n), k);
+}
+function adbPublicKey(key) {   // Android's RSAPublicKey struct: words, n0inv, n[64], rr[64], exponent (little-endian)
+  const W = 64, R = 1n << 32n, v = new DataView(new ArrayBuffer(8 + 8 * W + 4)), rr = (1n << 4096n) % key.n;
+  v.setUint32(0, W, true); v.setUint32(4, Number((R - modInv(key.n % R, R)) % R), true);
+  for (let i = 0; i < W; i++) {
+    v.setUint32(8 + 4 * i, Number((key.n >> BigInt(32 * i)) & 0xffffffffn), true);
+    v.setUint32(8 + 4 * W + 4 * i, Number((rr >> BigInt(32 * i)) & 0xffffffffn), true);
+  }
+  v.setUint32(8 + 8 * W, key.e, true);
+  return btoa(String.fromCharCode(...new Uint8Array(v.buffer))) + ' zm2-phone@quantum';
+}
+
+// ---------- USB ----------
+function kind(dev) {
+  for (const c of dev.configurations) for (const i of c.interfaces) for (const a of i.alternates)
+    if (a.interfaceClass === 0xff && a.interfaceSubclass === 0x42 && (a.interfaceProtocol === ADB || a.interfaceProtocol === FASTBOOT)) return a.interfaceProtocol;
+  return 0;
+}
+async function claim(dev, proto) {
+  if (!dev.opened) await dev.open();
+  if (!dev.configuration) await dev.selectConfiguration(dev.configurations[0].configurationValue);
+  for (const i of dev.configuration.interfaces) for (const a of i.alternates)
+    if (a.interfaceClass === 0xff && a.interfaceSubclass === 0x42 && a.interfaceProtocol === proto) {
+      await dev.claimInterface(i.interfaceNumber);
+      if (i.alternates.length > 1) await dev.selectAlternateInterface(i.interfaceNumber, a.alternateSetting);
+      const ep = d => a.endpoints.find(e => e.direction === d && e.type === 'bulk').endpointNumber;
+      return { dev, inEp: ep('in'), outEp: ep('out') };
+    }
+  throw new Error('the device has no matching USB interface');
+}
+async function readN(t, n) {
+  const out = new Uint8Array(n); let got = 0;
+  while (got < n) { const r = await t.dev.transferIn(t.inEp, n - got); const b = new Uint8Array(r.data.buffer, r.data.byteOffset, r.data.byteLength); out.set(b, got); got += b.length; }
+  return out;
+}
+
+// ---------- adb: connect, authenticate, "reboot:bootloader" ----------
+const CNXN = 0x4e584e43, AUTH = 0x48545541, OPEN = 0x4e45504f, OKAY = 0x59414b4f, CLSE = 0x45534c43;
+function adbHeader(cmd, a0, a1, data) {
+  const h = new DataView(new ArrayBuffer(24)); let sum = 0;
+  for (const b of data) sum = (sum + b) >>> 0;
+  [cmd, a0, a1, data.length, sum, cmd ^ 0xffffffff].forEach((x, i) => h.setUint32(4 * i, x >>> 0, true));
+  return new Uint8Array(h.buffer);
+}
+async function adbSend(t, cmd, a0, a1, data = new Uint8Array(0)) {
+  await t.dev.transferOut(t.outEp, adbHeader(cmd, a0, a1, data));
+  if (data.length) await t.dev.transferOut(t.outEp, data);
+}
+async function adbRecv(t) {
+  const h = new DataView((await readN(t, 24)).buffer), len = h.getUint32(12, true);
+  return { cmd: h.getUint32(0, true), a0: h.getUint32(4, true), data: len ? await readN(t, len) : new Uint8Array(0) };
+}
+function within(p, ms, msg) {   // adbd sends nothing when USB debugging is denied
+  let id;
+  return Promise.race([p, new Promise((_, no) => { id = setTimeout(() => no(new Error(msg)), ms); })]).finally(() => clearTimeout(id));
+}
+async function adbRebootBootloader(dev) {
+  const t = await claim(dev, ADB), key = await loadKey();
+  try {
+    await adbSend(t, CNXN, 0x01000000, 4096, enc('host::\0'));
+    let tokens = 0, asked = false, opened = false;
+    for (;;) {
+      const m = await within(adbRecv(t), asked ? 60000 : 10000, asked ? 'USB debugging was not allowed on the Walkman. Tap the button to try again.'
+                                                                       : 'no answer over adb. Unplug and replug the cable, then tap the button again.');
+      if (m.cmd === AUTH && m.a0 === 1) {   // also after a stale CNXN left queued by an earlier visit: authenticate again
+        opened = false;
+        if (++tokens === 1) await adbSend(t, AUTH, 2, 0, adbSign(key, m.data));
+        else if (!asked) { asked = true; log('On the Walkman, tap Allow (tick "Always allow").'); await adbSend(t, AUTH, 3, 0, enc(adbPublicKey(key) + '\0')); }
+      } else if (m.cmd === CNXN) {
+        if (!/ro\.product\.model=NW[-_]WM1ZM2/.test(dec(m.data))) throw new Error('this is not an NW-WM1ZM2, so it was not restarted');
+        if (dev.serialNumber) store.set('zm2-serial', dev.serialNumber);
+        await adbSend(t, OPEN, 1, 0, enc('reboot:bootloader\0'));
+        opened = true;
+      } else if (m.cmd === OKAY && opened) return;   // adbd started the reboot
+      else if (m.cmd === CLSE && opened) throw new Error('the Walkman refused to restart into its bootloader');
+    }
+  } finally { try { await dev.close(); } catch { /* it is restarting */ } }
+}
+
+// ---------- fastboot: set_active b, check, reboot ----------
+async function fb(t, cmd) {
+  await t.dev.transferOut(t.outEp, enc(cmd));
+  for (;;) {
+    const s = dec((await t.dev.transferIn(t.inEp, 256)).data), tag = s.slice(0, 4), body = s.slice(4);
+    if (tag === 'INFO') { log('  ' + body); continue; }
+    if (tag === 'OKAY') return body;
+    if (tag === 'FAIL') throw new Error(cmd + ' failed: ' + body);
+    throw new Error('unexpected reply to ' + cmd + ': ' + s);
+  }
+}
+let pending = null;   // a bootloader not seen in adb first: the second tap confirms it
+async function fastbootQuantum(dev) {
+  if (dev.vendorId !== FB_VID || dev.productId !== FB_PID) throw new Error('this is not the Walkman\'s bootloader, so nothing was changed');
+  const known = store.get('zm2-serial'), id = (dev.productName || 'device') + ' ' + (dev.serialNumber || '');
+  if (known && dev.serialNumber !== known) throw new Error('a different device is in fastboot, so nothing was changed');
+  if (!known && pending !== id) { pending = id; log('Found ' + id + ' in fastboot. If this is the Walkman, tap the button again and pick it again to switch it to Quantum.'); return false; }
+  const t = await claim(dev, FASTBOOT);
+  const count = await fb(t, 'getvar:slot-count');
+  if (count !== '2') throw new Error('unexpected slot count ' + count + ', so nothing was changed');
+  log('Current slot: ' + await fb(t, 'getvar:current-slot'));
+  await fb(t, 'set_active:b');
+  const now = await fb(t, 'getvar:current-slot');
+  if (now.replace('_', '') !== 'b') throw new Error('the slot is ' + now + ' after set_active');
+  if (dev.serialNumber) store.set('zm2-serial', dev.serialNumber);
+  log('Slot B set. Restarting into Quantum.');
+  await fb(t, 'reboot').catch(() => {});
+  try { await dev.close(); } catch { /* restarting */ }
+  return true;
+}
+
+async function selftest(jwk) {   // tests/test_phone_boot_page.py: RSA results, plus both protocols against scripted fake devices
+  const key = fromJwk(jwk), token = Uint8Array.from({ length: 20 }, (_, i) => i * 7 + 1), out = {
+    n: key.n.toString(16), e: key.e, pub: adbPublicKey(key), token: hex(token), sig: hex(adbSign(key, token)),
+    header: hex(adbHeader(CNXN, 0x01000000, 4096, enc('host::\0'))) };
+  store.set('zm2-adb-key', JSON.stringify(jwk));
+  const pkt = (cmd, a0, data = '') => [adbHeader(cmd, a0, 1, enc(data)), ...(data ? [enc(data)] : [])];
+  const walkman = 'device::ro.product.name=icx1299_002;ro.product.model=NW-WM1ZM2;ro.product.device=icx1298;features=shell_v2';
+  const fake = (proto, replies, o = {}) => {
+    const sent = [], alt = { interfaceClass: 0xff, interfaceSubclass: 0x42, interfaceProtocol: proto, alternateSetting: 0,
+      endpoints: [{ direction: 'in', type: 'bulk', endpointNumber: 1 }, { direction: 'out', type: 'bulk', endpointNumber: 2 }] };
+    const cfg = { configurationValue: 1, interfaces: [{ interfaceNumber: 0, alternates: [alt] }] };
+    return { sent, vendorId: FB_VID, productId: FB_PID, serialNumber: 'SN1', productName: 'USB download gadget', opened: false,
+      configurations: [cfg], configuration: cfg, ...o, async open() { this.opened = true; }, async close() {}, async claimInterface() {},
+      async transferOut(ep, d) { sent.push(proto === ADB && d.length === 24 ? dec(d.slice(0, 4)) : dec(d).replace(/[^ -~]/g, '').slice(0, 24)); },
+      async transferIn() { const b = replies.shift(); if (!b) throw new Error('device gone'); const u = typeof b === 'string' ? enc(b) : b; return { data: new DataView(u.buffer, u.byteOffset, u.byteLength) }; } };
+  };
+  const run = async (f, dev) => { try { return { r: await f(dev), sent: dev.sent }; } catch (e) { return { err: String(e.message || e), sent: dev.sent }; } };
+  const fbOk = () => ['OKAY2', 'OKAYa', 'OKAY', 'OKAYb', 'OKAY'];
+  store.set('zm2-serial', '');
+  out.adb_stale = await run(adbRebootBootloader, fake(ADB, [...pkt(CNXN, 0x01000000, walkman), ...pkt(AUTH, 1, 'x'.repeat(20)), ...pkt(CNXN, 0x01000000, walkman), ...pkt(OKAY, 7)]));
+  out.adb_other = await run(adbRebootBootloader, fake(ADB, [...pkt(CNXN, 0x01000000, walkman.replace('NW-WM1ZM2', 'Pixel 8'))]));
+  out.adb_serial = store.get('zm2-serial');
+  store.set('zm2-serial', 'SN1');
+  out.fb_ok = await run(fastbootQuantum, fake(FASTBOOT, fbOk()));
+  out.fb_other_vid = await run(fastbootQuantum, fake(FASTBOOT, fbOk(), { vendorId: 0x18d1, productId: 0x4ee0 }));
+  out.fb_no_serial = await run(fastbootQuantum, fake(FASTBOOT, fbOk(), { serialNumber: '' }));
+  out.fb_other_serial = await run(fastbootQuantum, fake(FASTBOOT, fbOk(), { serialNumber: 'SN2' }));
+  out.fb_no_slot_count = await run(fastbootQuantum, fake(FASTBOOT, ['FAILunknown variable', ...fbOk()]));
+  store.set('zm2-serial', '');
+  const first = fake(FASTBOOT, fbOk(), { serialNumber: 'SN3' });
+  out.fb_unknown_first_tap = await run(fastbootQuantum, first);
+  out.fb_unknown_second_tap = await run(fastbootQuantum, fake(FASTBOOT, fbOk(), { serialNumber: 'SN3' }));
+  return out;
+}
+
+if (new URLSearchParams(location.search).has('selftest')) {
+  $('selftest').textContent = JSON.stringify(await selftest(JSON.parse(decodeURIComponent(location.hash.slice(1)))));
+  $('selftest').hidden = false;
+} else if (!navigator.usb || (document.permissionsPolicy || document.featurePolicy)?.allowsFeature?.('usb') === false) {
+  $('go').disabled = true;
+  log(navigator.usb ? 'USB is blocked where this page is open. Open it from its own https address in Chrome.' : 'This browser cannot use USB. Open this page in Chrome on Android.');
+} else $('go').onclick = async () => {
+  $('go').disabled = true; $('log').textContent = '';
+  try {
+    const dev = await navigator.usb.requestDevice({ filters: FILTERS });   // Android Chrome re-asks after every re-plug anyway
+    if (kind(dev) === ADB) {
+      log('Restarting the Walkman into its bootloader...');
+      await adbRebootBootloader(dev);
+      log('When the Walkman shows its bootloader screen, tap the button again and pick "USB download gadget". If it is not listed, unplug and replug the cable.');
+      return;
+    }
+    if (!await fastbootQuantum(dev)) return;
+    log('Done. The Walkman is starting Quantum; unplug it once the Quantum screen shows.');
+  } catch (e) { log(e.name === 'NotFoundError' ? 'No device picked.' : 'Stopped: ' + (e.message || e)); }
+  finally { $('go').disabled = false; }
+};
+</script>
+</body>
+</html>
